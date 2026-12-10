@@ -1,0 +1,206 @@
+name: osv-scan
+
+# Reusable dependency scan. Callers run it daily and pin it by commit SHA.
+# Keeps one living issue (label `osv-scan`) per repo: open while there are
+# findings or a scan error, body rewritten each run, owner @-mentioned only
+# when the findings hash changes. Fails only on a scan error or a
+# Critical/High finding with a fixed version.
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  scan:
+    name: osv-scanner
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    concurrency:
+      group: osv-scan-${{ github.repository }}
+    env:
+      OSV_VERSION: v2.7.1
+      OSV_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8 # osv-scanner_linux_amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Never fails: an install or scan failure is reported as a scan error.
+      - name: install and scan
+        id: scan
+        run: |
+          bin="$RUNNER_TEMP/osv-scanner" err="$RUNNER_TEMP/osv.err"
+          if curl -fsSL -o "$bin" "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64" 2> "$err" \
+            && echo "${OSV_SHA256}  $bin" | sha256sum -c - >> "$err" 2>&1 && chmod +x "$bin"; then
+            "$bin" scan source -r --format json . > "$RUNNER_TEMP/osv.json" 2> "$err"
+            echo "exit=$?" >> "$GITHUB_OUTPUT"
+          else
+            echo "exit=install-failed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: report
+        id: report
+        if: always()
+        env:
+          OSV_EXIT: ${{ steps.scan.outputs.exit }}
+          OSV_JSON: ${{ runner.temp }}/osv.json
+          OSV_ERR: ${{ runner.temp }}/osv.err
+          REPORT_MD: ${{ runner.temp }}/report.md
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, traceback
+
+          # osv-scanner exit codes: 0 clean, 1 findings; anything else (incl.
+          # 128 "no packages found", install failure) is a scan error.
+          code = os.environ.get("OSV_EXIT") or "none"
+          error = code not in ("0", "1")
+          ws = os.environ.get("GITHUB_WORKSPACE", "")
+
+          def band(score):
+              try:
+                  s = float(score)
+              except (TypeError, ValueError):
+                  return "Unscored", 0
+              for name, low, rank in (("Critical", 9, 4), ("High", 7, 3), ("Medium", 4, 2), ("Low", 0.1, 1)):
+                  if s >= low:
+                      return name, rank
+              return "Unscored", 0
+
+          findings = []
+          def parse():
+              data = json.load(open(os.environ["OSV_JSON"]))
+              for res in data.get("results") or []:
+                  src = os.path.relpath(res["source"]["path"], ws) if ws else res["source"]["path"]
+                  for p in res.get("packages") or []:
+                      pkg = p["package"]
+                      vulns = {v["id"]: v for v in p.get("vulnerabilities") or []}
+                      for g in p.get("groups") or []:
+                          # Heuristic: any `fixed` event for this package counts as a fix;
+                          # OSV ranges are not version-compared here.
+                          fixed = sorted({
+                              ev["fixed"]
+                              for vid in g["ids"] if vid in vulns
+                              for a in vulns[vid].get("affected") or []
+                              if a.get("package", {}).get("name") == pkg["name"]
+                              for r in a.get("ranges") or []
+                              for ev in r.get("events") or [] if "fixed" in ev
+                          })
+                          sev, rank = band(g.get("max_severity"))
+                          findings.append({
+                              "src": src, "eco": pkg["ecosystem"], "name": pkg["name"],
+                              "version": pkg["version"], "ids": sorted(g["ids"]),
+                              "sev": sev, "rank": rank, "score": g.get("max_severity") or "",
+                              "fixed": fixed, "actionable": rank >= 3 and bool(fixed),
+                          })
+
+          if not error:
+              try:
+                  parse()
+              except Exception:
+                  error, findings = True, []
+                  open(os.environ["OSV_ERR"], "a").write("\nreport parse failed:\n" + traceback.format_exc())
+
+          findings.sort(key=lambda f: (-f["rank"], -float(f["score"] or 0), f["src"], f["name"], f["ids"]))
+          actionable = [f for f in findings if f["actionable"]]
+          other = [f for f in findings if not f["actionable"]]
+
+          keys = sorted(f"{f['src']}|{f['eco']}|{f['name']}|{f['version']}|{','.join(f['ids'])}|{f['actionable']}" for f in findings)
+          if error:
+              keys.append(f"error:{code}")
+          digest = hashlib.sha256("\n".join(keys).encode()).hexdigest()[:16] if keys else "clean"
+
+          def link(i):
+              return f"[{i}](https://osv.dev/vulnerability/{i})"
+
+          def table(rows, limit=150):
+              out = ["| Severity | Package | Version | Fixed in | Advisory | Lockfile |", "|---|---|---|---|---|---|"]
+              for f in rows[:limit]:
+                  score = f" ({f['score']})" if f["score"] else ""
+                  out.append(f"| {f['sev']}{score} | `{f['name']}` | {f['version']} | {', '.join(f['fixed'][:3]) or '—'} | {' '.join(link(i) for i in f['ids'])} | `{f['src']}` |")
+              if len(rows) > limit:
+                  out.append(f"\n{len(rows) - limit} more rows omitted; see the run log.")
+              return "\n".join(out)
+
+          sha = os.environ.get("GITHUB_SHA", "")[:12]
+          md = [f"<!-- osv-scan:hash={digest} -->",
+                f"**{len(actionable)} actionable, {len(findings)} total** · commit `{sha}` · [run]({os.environ['RUN_URL']})",
+                "",
+                "Actionable = Critical/High with a fixed version; these fail the run. Others are reported only.",
+                "This body is rewritten by every scan; the issue closes on a clean run."]
+          if error:
+              try:
+                  err = open(os.environ["OSV_ERR"]).read()[-3000:]
+              except OSError:
+                  err = "(no stderr captured)"
+              md += ["", f"### Scan error (osv-scanner exit {code})", "", "````", err, "````"]
+          if actionable:
+              md += ["", "### Actionable", "", table(actionable)]
+          if other:
+              md += ["", "### Reported, not failing", "", table(other)]
+          body = "\n".join(md) + "\n"
+          if len(body) > 60000:  # GitHub issue body limit is 65536
+              body = body[:60000] + "\n\nTruncated; see the run log.\n"
+          open(os.environ["REPORT_MD"], "w").write(body)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"hash={digest}\nerror={'true' if error else 'false'}\n")
+              o.write(f"actionable={len(actionable)}\ntotal={len(findings)}\n")
+          print("\n".join(md))
+          PY
+
+      - name: update issue
+        if: always() && steps.report.outputs.hash != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NOTIFY: ${{ github.repository_owner }}
+          HASH: ${{ steps.report.outputs.hash }}
+          ERROR: ${{ steps.report.outputs.error }}
+          ACTIONABLE: ${{ steps.report.outputs.actionable }}
+          TOTAL: ${{ steps.report.outputs.total }}
+          REPORT_MD: ${{ runner.temp }}/report.md
+        run: |
+          set -euo pipefail
+          label=osv-scan
+          title="OSV dependency scan: $ACTIONABLE actionable, $TOTAL total"
+          [ "$ERROR" = true ] && title="OSV dependency scan: scan error"
+          gh label create "$label" --color B60205 --description "Living OSV dependency scan report" --force >/dev/null
+
+          num=$(gh issue list --label "$label" --state all --limit 1 --json number --jq '.[0].number // empty')
+          state="" old=""
+          if [ -n "$num" ]; then
+            state=$(gh issue view "$num" --json state --jq .state)
+            old=$(gh issue view "$num" --json body --jq '[.body | capture("osv-scan:hash=(?<h>[0-9a-z]+)")? | .h][0] // ""')
+          fi
+
+          if [ "$HASH" = clean ]; then
+            if [ "$state" = OPEN ]; then
+              gh issue edit "$num" --title "OSV dependency scan: clean" --body-file "$REPORT_MD"
+              gh issue close "$num" --comment "Clean scan."
+            fi
+            exit 0
+          fi
+
+          if [ -z "$num" ]; then
+            url=$(gh issue create --title "$title" --label "$label" --body-file "$REPORT_MD")
+            num=${url##*/}
+          else
+            gh issue edit "$num" --title "$title" --body-file "$REPORT_MD"
+            [ "$state" = CLOSED ] && gh issue reopen "$num"
+          fi
+          if [ "$HASH" != "$old" ]; then
+            gh issue comment "$num" --body "@$NOTIFY findings changed: $ACTIONABLE actionable, $TOTAL total$([ "$ERROR" = true ] && echo ', scan error')."
+          fi
+
+      - name: fail on actionable findings or scan error
+        if: always() && (steps.report.outputs.error != 'false' || steps.report.outputs.actionable != '0')
+        env:
+          ERROR: ${{ steps.report.outputs.error }}
+          ACTIONABLE: ${{ steps.report.outputs.actionable }}
+        run: |
+          echo "::error::scan error=${ERROR:-unknown}, actionable findings=${ACTIONABLE:-unknown}"
+          exit 1
