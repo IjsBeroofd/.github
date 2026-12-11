@@ -72,8 +72,11 @@ jobs:
               return "Unscored", 0
 
           def vkey(v):
-              # Numeric components only; good enough to pick the matching range for display.
-              return tuple(int(x) for x in re.findall(r"\d+", v.split("+")[0].split("-")[0]))
+              # Numeric components, trailing zeros dropped (1.2 == 1.2.0); prerelease ignored.
+              k = [int(x) for x in re.findall(r"\d+", v.split("+")[0].split("-")[0])]
+              while k and k[-1] == 0:
+                  k.pop()
+              return tuple(k)
 
           findings = []
           def parse():
@@ -93,6 +96,8 @@ jobs:
                                   if a.get("package", {}).get("name") != pkg["name"]:
                                       continue
                                   for r in a.get("ranges") or []:
+                                      if r.get("type") == "GIT":  # commit hashes, not versions
+                                          continue
                                       intro = None
                                       for ev in r.get("events") or []:
                                           if "introduced" in ev:
