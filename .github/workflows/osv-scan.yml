@@ -32,6 +32,7 @@ jobs:
       - name: install and scan
         id: scan
         run: |
+          set +e  # osv-scanner exits 1 on findings; the exit code is recorded, not fatal
           bin="$RUNNER_TEMP/osv-scanner" err="$RUNNER_TEMP/osv.err"
           if curl -fsSL -o "$bin" "https://github.com/google/osv-scanner/releases/download/${OSV_VERSION}/osv-scanner_linux_amd64" 2> "$err" \
             && echo "${OSV_SHA256}  $bin" | sha256sum -c - >> "$err" 2>&1 && chmod +x "$bin"; then
