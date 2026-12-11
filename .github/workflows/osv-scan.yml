@@ -53,7 +53,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, traceback
+          import hashlib, json, os, re, traceback
 
           # osv-scanner exit codes: 0 clean, 1 findings; anything else (incl.
           # 128 "no packages found", install failure) is a scan error.
@@ -71,6 +71,13 @@ jobs:
                       return name, rank
               return "Unscored", 0
 
+          def vkey(v):
+              # Numeric components, trailing zeros dropped (1.2 == 1.2.0); prerelease ignored.
+              k = [int(x) for x in re.findall(r"\d+", v.split("+")[0].split("-")[0])]
+              while k and k[-1] == 0:
+                  k.pop()
+              return tuple(k)
+
           findings = []
           def parse():
               data = json.load(open(os.environ["OSV_JSON"]))
@@ -80,22 +87,33 @@ jobs:
                       pkg = p["package"]
                       vulns = {v["id"]: v for v in p.get("vulnerabilities") or []}
                       for g in p.get("groups") or []:
-                          # Heuristic: any `fixed` event for this package counts as a fix;
-                          # OSV ranges are not version-compared here.
-                          fixed = sorted({
-                              ev["fixed"]
-                              for vid in g["ids"] if vid in vulns
-                              for a in vulns[vid].get("affected") or []
-                              if a.get("package", {}).get("name") == pkg["name"]
-                              for r in a.get("ranges") or []
-                              for ev in r.get("events") or [] if "fixed" in ev
-                          })
+                          # Actionable if any `fixed` event exists for this package (heuristic).
+                          # Display prefers the fix for the range holding the installed version.
+                          fixed, applies = set(), set()
+                          cur = vkey(pkg["version"])
+                          for vid in g["ids"]:
+                              for a in (vulns.get(vid) or {}).get("affected") or []:
+                                  if a.get("package", {}).get("name") != pkg["name"]:
+                                      continue
+                                  for r in a.get("ranges") or []:
+                                      if r.get("type") == "GIT":  # commit hashes, not versions
+                                          continue
+                                      intro = None
+                                      for ev in r.get("events") or []:
+                                          if "introduced" in ev:
+                                              intro = ev["introduced"]
+                                          elif "fixed" in ev:
+                                              fixed.add(ev["fixed"])
+                                              if intro is not None and vkey(intro) <= cur < vkey(ev["fixed"]):
+                                                  applies.add(ev["fixed"])
+                          fixed = sorted(fixed, key=vkey)
+                          shown = sorted(applies, key=vkey) or fixed[:3]
                           sev, rank = band(g.get("max_severity"))
                           findings.append({
                               "src": src, "eco": pkg["ecosystem"], "name": pkg["name"],
                               "version": pkg["version"], "ids": sorted(g["ids"]),
                               "sev": sev, "rank": rank, "score": g.get("max_severity") or "",
-                              "fixed": fixed, "actionable": rank >= 3 and bool(fixed),
+                              "fixed": shown, "actionable": rank >= 3 and bool(fixed),
                           })
 
           if not error:
@@ -121,7 +139,7 @@ jobs:
               out = ["| Severity | Package | Version | Fixed in | Advisory | Lockfile |", "|---|---|---|---|---|---|"]
               for f in rows[:limit]:
                   score = f" ({f['score']})" if f["score"] else ""
-                  out.append(f"| {f['sev']}{score} | `{f['name']}` | {f['version']} | {', '.join(f['fixed'][:3]) or '—'} | {' '.join(link(i) for i in f['ids'])} | `{f['src']}` |")
+                  out.append(f"| {f['sev']}{score} | `{f['name']}` | {f['version']} | {', '.join(f['fixed']) or '—'} | {' '.join(link(i) for i in f['ids'])} | `{f['src']}` |")
               if len(rows) > limit:
                   out.append(f"\n{len(rows) - limit} more rows omitted; see the run log.")
               return "\n".join(out)
